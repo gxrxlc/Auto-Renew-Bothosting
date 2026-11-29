@@ -1,14 +1,13 @@
 name: Auto Renew Bot-hosting
 
 on:
-  workflow_dispatch:
-  # 注意：这里故意去掉了 GitHub schedule
-  # GitHub 定时触发在这个仓库上一直不触发，改由 Cloudflare Workers 的 Cron Trigger
-  # 调 workflow_dispatch API 来触发，和手动点 Run workflow 走同一个入口
+  repository_dispatch:
+    types: [active_cron] # 支持被 Cloudflare 外部秒级唤醒，解决 GitHub 定时延迟慢的问题
+  workflow_dispatch:     # 保留手动触发按钮
 
 jobs:
   Renew-bot:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       actions: write
       contents: read
@@ -38,7 +37,9 @@ jobs:
       - name: 🚀 运行续期脚本
         env:
           EMAIL: ${{ secrets.EMAIL }}
-          PASSWORD: ${{ secrets.PASSWORD }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          SESSION_TOKEN: ${{ secrets.SESSION_TOKEN }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
@@ -62,7 +63,7 @@ jobs:
           count=0
           for run_id in $runs; do
             count=$((count + 1))
-            if [ $count -gt 5 ]; then
+            if [ $count -gt 1 ]; then
               echo "删除运行记录: $run_id"
               gh run delete $run_id || true
             fi
