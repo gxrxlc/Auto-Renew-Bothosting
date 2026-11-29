@@ -361,6 +361,13 @@ best.click();
 return 'clicked:' + (best.innerText || best.value || '').trim().slice(0, 40);
 """
 
+TOAST_JS = """
+var s = document.querySelectorAll('[role="alert"], [role="status"], [class*="toast"], [class*="Toast"], [class*="notif"]');
+var o = [];
+for (var i = 0; i < s.length; i++) { var t = (s[i].innerText || '').trim(); if (t) o.push(t.slice(0, 80)); }
+return o.join(' | ');
+"""
+
 MODAL_LIST_JS = """
 var out = [];
 var btns = document.querySelectorAll('button, [role="button"], a.btn, input[type="submit"]');
@@ -606,31 +613,28 @@ def main():
                 send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
                 return
 
-            # 点击续期按钮
+            # 点击续期按钮：只用 JS 点弹窗内、未禁用的按钮（sb.click 点到禁用按钮不会报错）
             print("⏳ 等待续期按钮可用并点击...")
-            time.sleep(5) 
-
-            modal_button_clicked = False
             try:
-                selector = 'div[role="dialog"] button.btn-primary' 
-                sb.click(selector, timeout=8)
-                modal_button_clicked = True
-                print("✅ 已点击续期按钮")
-            except Exception as e:
-                print(f"续期按钮点击失败: {e}")
-
-            # 兜底: 新版页面弹窗结构变化时，用 JS 扫描可见按钮并点击
+                sb.save_screenshot("modal_before_click.png")
+            except Exception:
+                pass
+            print(f"🔍 点击前可见按钮: {js(sb, MODAL_LIST_JS, '')}")
+            modal_button_clicked = False
+            for _ in range(30):
+                res = js(sb, MODAL_CLICK_JS, None)
+                if isinstance(res, str) and res.startswith("clicked:"):
+                    modal_button_clicked = True
+                    print(f"✅ 已点击弹窗续期按钮: '{res[8:]}'")
+                    break
+                sb.sleep(1)
             if not modal_button_clicked:
-                for _ in range(20):
-                    res = js(sb, MODAL_CLICK_JS, None)
-                    if isinstance(res, str) and res.startswith("clicked:"):
-                        modal_button_clicked = True
-                        print(f"✅ 已点击续期按钮(兜底): '{res[8:]}'")
-                        break
-                    sb.sleep(1)
-                if not modal_button_clicked:
-                    print(f"🔍 页面可见按钮: {js(sb, MODAL_LIST_JS, '')}")
-
+                print(f"❌ 30 秒内弹窗里没有可用的续期按钮, 可见按钮: {js(sb, MODAL_LIST_JS, '')}")
+            sb.sleep(3)
+            toast = js(sb, TOAST_JS, "")
+            if toast:
+                print(f"💬 页面提示: {toast}")
+            print(f"🔍 点击后可见按钮: {js(sb, MODAL_LIST_JS, '')}")
             print("⏳ 等待新的过期时间...")
             sb.sleep(8)
             # 刷新账单页再读取，避免读到点击前的旧页面
