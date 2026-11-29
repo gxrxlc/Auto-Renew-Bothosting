@@ -302,7 +302,7 @@ def format_countdown(countdown_str: str) -> str:
 
 # 归一化日期为 YYYY/MM/DD
 def normalize_date(date_str: str) -> str:
-    parts = date_str.replace('-', '/').split('/')
+    parts = date_str.split('/')
     if len(parts) == 3:
         if len(parts[2]) == 4:   # MM/DD/YYYY
             return f"{parts[2]}/{int(parts[0]):02d}/{int(parts[1]):02d}"
@@ -310,18 +310,22 @@ def normalize_date(date_str: str) -> str:
             return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
     return date_str
 
-DATE_RE = r"(\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
+DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
 
 # 获取过期日期
+DATE_RE = r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
 def extract_expiry_date(page_source: str) -> str:
     patterns = [
-        r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,   # Expires 10/24/2026. Renew manually to extend it for 4 days.
-        DATE_RE,                                # 兜底: 账单页纯文本中通常只有到期日期
+        r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,   # 优先匹配包含 "Expires" 的
+        DATE_RE,                                # 兜底匹配
     ]
+    
     for pattern in patterns:
         match = re.search(pattern, page_source)
         if match:
+            # match.group(1) 现在能准确拿到完整的日期字符串
             return normalize_date(match.group(1))
+            
     return None
 
 # 优先从 DOM 的 st-meta 元素提取到期日期 (不依赖页面语言)
@@ -336,64 +340,7 @@ def get_expiry_from_dom(sb) -> str:
             pass
     return None
 
-
-# 弹窗续期按钮兜底：扫描可见按钮，优先弹窗内、文字含 renew/confirm 等、DOM 靠后的
-MODAL_CLICK_JS = """
-var vis = function(el){ var r = el.getBoundingClientRect(); var st = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0'; };
-var words = ['renew', 'confirm', 'claim', 'continue', 'submit', 'extend', 'yes'];
-var btns = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"], a.btn, input[type="submit"]')).filter(vis);
-var best = null, bestScore = -1;
-for (var i = 0; i < btns.length; i++) {
-    var b = btns[i];
-    var t = (b.innerText || b.value || '').trim();
-    var low = t.toLowerCase();
-    if (!words.some(function(w){ return low.indexOf(w) >= 0; })) continue;
-    if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
-    var inModal = !!b.closest('[role="dialog"], .modal, [class*="modal"], [class*="Modal"], [class*="dialog"], [class*="Dialog"], [data-state="open"]');
-    if (!inModal && low === 'renew free plan') continue;
-    var score = (inModal ? 100000 : 0) + i;
-    if (score > bestScore) { bestScore = score; best = b; }
-}
-if (!best) return null;
-best.scrollIntoView({block: 'center'});
-best.click();
-return 'clicked:' + (best.innerText || best.value || '').trim().slice(0, 40);
-"""
-
-TOAST_JS = """
-var s = document.querySelectorAll('[role="alert"], [role="status"], [class*="toast"], [class*="Toast"], [class*="notif"]');
-var o = [];
-for (var i = 0; i < s.length; i++) { var t = (s[i].innerText || '').trim(); if (t) o.push(t.slice(0, 80)); }
-return o.join(' | ');
-"""
-
-MODAL_LIST_JS = """
-var out = [];
-var btns = document.querySelectorAll('button, [role="button"], a.btn, input[type="submit"]');
-for (var i = 0; i < btns.length; i++) {
-    var r = btns[i].getBoundingClientRect();
-    if (r.width > 0 && r.height > 0) out.push((btns[i].innerText || btns[i].value || '').trim().slice(0, 30) + (btns[i].disabled ? '(disabled)' : ''));
-}
-return out.join(' | ');
-"""
-
 # 主流程
-# 关闭 Cookie 同意弹窗（欧洲代理 IP 会弹 Consent / Do not consent）
-_CONSENT_JS = """(function(){var w=['do not consent','consent','accept all','reject all','agree','i accept'];
-var b=Array.prototype.slice.call(document.querySelectorAll('button,[role="button"]'));
-for(var i=0;i<w.length;i++){for(var j=0;j<b.length;j++){var t=(b[j].innerText||'').trim().toLowerCase();
-if(t===w[i]&&b[j].getBoundingClientRect().width>0){b[j].click();return w[i];}}}return '';})()"""
-
-def dismiss_consent(sb):
-    try:
-        hit = js(sb, "return " + _CONSENT_JS, default="")
-    except Exception:
-        hit = ""
-    if hit:
-        print(f"🍪 已关闭 Cookie 同意弹窗: '{hit}'")
-        sb.sleep(2)
-
 def main():
     print("#" * 25)
     print("   Bot-hosting 自动续期")
@@ -425,45 +372,16 @@ def main():
             print("🚀 启动浏览器...")
             try:
                 print(f"🌐 访问 {BASE_URL}/login")
-                sb.uc_open_with_reconnect(f"{BASE_URL}/login", 6)
+                sb.open(f"{BASE_URL}/login")
                 sb.wait_for_ready_state_complete()
-                # 等登录表单出现；期间若是 Cloudflare 盾 / Cookie 同意框就处理掉
-                form_ok = False
-                for i in range(30):
-                    dismiss_consent(sb)
-                    if sb.is_element_visible('input[type="email"]') or sb.is_element_visible('input[type="password"]'):
-                        form_ok = True
-                        break
-                    low = sb.get_page_source().lower()
-                    if "just a moment" in low or "verify you are human" in low:
-                        if i % 5 == 0:
-                            print("🛡️ 检测到 Cloudflare 盾，尝试点击...")
-                            try:
-                                sb.uc_gui_click_captcha()
-                            except Exception as e:
-                                print(f"⚠️ 点击 Cloudflare 盾失败: {e}")
-                    sb.sleep(1)
-                if not form_ok:
-                    print(f"❌ 登录表单未出现: URL={sb.get_current_url()} Title={sb.get_title()}")
-                    try:
-                        sb.save_screenshot("login_page.png")
-                    except Exception:
-                        pass
-                    raise RuntimeError("登录表单未出现（可能被 Cloudflare 拦截，见 login_page.png）")
-
-                # 新版登录页：先填邮箱 -> Continue with email -> 再出现密码框
-                if not sb.is_element_visible('input[type="password"]'):
-                    print("📧 填写邮箱...")
-                    sb.type('input[type="email"]', EMAIL)
-                    sb.sleep(1)
-                    sb.click('button[type="submit"]')  # Continue with email
-                    sb.wait_for_element_visible('input[type="password"]', timeout=20)
-                else:
-                    print("📧 填写邮箱...")
-                    sb.type('input[type="email"]', EMAIL)
+                sb.sleep(3)
+                sb.click('button[type="submit"]') # 点击 Continue with email 按钮
+                sb.sleep(12)  # 等待页面加载
+                print(f"📧 填写邮箱...")
+                sb.input('input[type="email"]', EMAIL)
                 sb.sleep(1)
-                print("🔑 填写密码...")
-                sb.type('input[type="password"]', PASSWORD)
+                print(f"🔑 填写密码...")
+                sb.input('input[type="password"]', PASSWORD)
                 sb.sleep(3)
 
                 if wait_turnstile_present(sb):
@@ -489,7 +407,7 @@ def main():
                 current_title = sb.get_title()
                 print(f"📝 当前URL: {current_url}, Title: {current_title}")
 
-                if ("/a/billings" in current_url or "/dash/billings" in current_url) and "/login" not in current_url and "error=" not in current_url:
+                if "/dash/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
                     login_ok = True
                     print("✅ Password 登录成功,当前已到达账单页")
                 else:
@@ -500,45 +418,6 @@ def main():
         if not login_ok:
             send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
             return
-
-        # 等账单页真正渲染出来（标题变成 Billing、或出现到期日/续期按钮），否则刷新重试
-        def _billing_ready():
-            try:
-                if "billing" in (sb.get_title() or "").lower():
-                    return True
-            except Exception:
-                pass
-            try:
-                txt = sb.get_page_source() or ""
-            except Exception:
-                return False
-            return bool(re.search(r"renew|expires|cooldown", txt, re.I))
-
-        ready = False
-        for attempt in range(3):
-            for _ in range(20):
-                dismiss_consent(sb)
-                if _billing_ready():
-                    ready = True
-                    break
-                sb.sleep(1)
-            if ready:
-                break
-            print(f"🔁 账单页未渲染完成 (Title={sb.get_title()})，第 {attempt + 1} 次刷新...")
-            try:
-                sb.uc_open_with_reconnect(f"{BASE_URL}/dash/billings", 6)
-            except Exception:
-                sb.open(f"{BASE_URL}/dash/billings")
-            sb.wait_for_ready_state_complete()
-        if ready:
-            print(f"📄 账单页已加载: Title={sb.get_title()}")
-        else:
-            print(f"⚠️ 账单页仍未正常显示: URL={sb.get_current_url()} Title={sb.get_title()}")
-            try:
-                print("   页面文字: " + (sb.get_page_text() or "")[:300].replace("\n", " | "))
-                sb.save_screenshot("billing_not_ready.png")
-            except Exception:
-                pass
 
         # 提取当前到期日期
         sb.sleep(3)
@@ -556,11 +435,9 @@ def main():
         outer_renew_selector = None
         countdown_text = None
         possible_selectors = [
-            'button:contains("Renew")',
+            'type:button("Renew free plan")',
             'button:contains("Renew free plan")',
-            'a:contains("Renew")',
-            '[class*="renew"]',
-            '[class*="Renew"]',
+            '[class*="btn btn-primary btn-sm"]',
         ]
 
         for selector in possible_selectors:
@@ -613,38 +490,24 @@ def main():
                 send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
                 return
 
-            # 点击续期按钮：只用 JS 点弹窗内、未禁用的按钮（sb.click 点到禁用按钮不会报错）
+            # 点击续期按钮
             print("⏳ 等待续期按钮可用并点击...")
-            try:
-                sb.save_screenshot("modal_before_click.png")
-            except Exception:
-                pass
-            print(f"🔍 点击前可见按钮: {js(sb, MODAL_LIST_JS, '')}")
+            time.sleep(5) 
+
             modal_button_clicked = False
-            for _ in range(30):
-                res = js(sb, MODAL_CLICK_JS, None)
-                if isinstance(res, str) and res.startswith("clicked:"):
-                    modal_button_clicked = True
-                    print(f"✅ 已点击弹窗续期按钮: '{res[8:]}'")
-                    break
-                sb.sleep(1)
-            if not modal_button_clicked:
-                print(f"❌ 30 秒内弹窗里没有可用的续期按钮, 可见按钮: {js(sb, MODAL_LIST_JS, '')}")
-            sb.sleep(3)
-            toast = js(sb, TOAST_JS, "")
-            if toast:
-                print(f"💬 页面提示: {toast}")
-            print(f"🔍 点击后可见按钮: {js(sb, MODAL_LIST_JS, '')}")
-            print("⏳ 等待新的过期时间...")
-            sb.sleep(8)
-            # 刷新账单页再读取，避免读到点击前的旧页面
             try:
-                sb.open("https://bot-hosting.net/dash/billings")
-                sb.wait_for_ready_state_complete()
-                sb.sleep(4)
-                sb.save_screenshot("renew_result.png")
+                selector = 'div[role="dialog"] button.btn-primary' 
+                sb.click(selector, timeout=8)
+                modal_button_clicked = True
+                print("✅ 已点击续期按钮")
             except Exception as e:
-                print(f"⚠️ 刷新账单页失败: {e}")
+                print(f"续期按钮点击失败: {e}")
+
+            sb.sleep(5)
+            sb.refresh()
+            print("⏳ 等待新的过期时间...")
+            sb.wait_for_ready_state_complete()
+            sb.sleep(3)
 
             # 提取新的到期日期和倒计时
             try:
