@@ -47,9 +47,19 @@
 
 ## 运行时间
 
+这个 workflow **没有内置 `schedule`**，靠外部定时唤醒，节奏按你自己的来：
+
+- `repository_dispatch`（`active_cron`）：外部 Cloudflare cron 用 API 唤醒，秒级，不依赖 GitHub 自己的定时（GitHub 的 schedule 经常延迟几十分钟甚至跳过）。
 - `workflow_dispatch`：Actions 页面手动跑。
-- `schedule`：默认每 6 小时跑一次。冷却期内跑只会多发一条「未到续期时间」，不影响；想省额度可以改成一天一次。
-- 如果你用外部 Cloudflare cron 唤醒（`repository_dispatch: active_cron`），可以把 `schedule` 那两行删掉。
+
+想让 GitHub 自己按时跑，再在 `on:` 下加：
+
+```yaml
+  schedule:
+    - cron: '0 */6 * * *'
+```
+
+冷却期内跑只会多发一条「未到续期时间」，不影响续期本身。
 
 ## 看日志
 
