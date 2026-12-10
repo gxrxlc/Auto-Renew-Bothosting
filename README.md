@@ -1,67 +1,65 @@
-## 🚀 Bot-hosting 自动续期（GitHub Actions）
+# 🚀 Bot-hosting 自动续期（GitHub Actions）
 
-这是一个基于 GitHub Actions 的自动化脚本，用于定时登录自动续期 [Bot-hosting](https://bot-hosting.net) 服务。
+定时登录 [Bot-hosting](https://bot-hosting.net) 的账单页：冷却一结束就点续期，把 Free 计划的到期日往后推 4 天，并把结果发到 Telegram。
 
-⚠️ 有cf盾,太垃圾的机房节点可能过不了，建议用稍微干净点的节点,[B2proxy住宅代理](https://www.b2proxy.com/signup?code=0F5133)
-
-━━━━━━━━━━━━━━━━━━━━━━
-
-### 🔐 Secrets 配置说明
-
-| Secret 名称         | 是否必填 | 说明                                              |
-|---------------------|----------|---------------------------------------------------|
-| EMAIL              | ❌ 可选  | 用于通知使用的Email,可随意填写                          |
-| SESSION_TOKEN      | ❌ 可选  | Bot-hosting session_token，cookie里获取               |
-| DISCORD_TOKEN      | ✅ 必填  | Discord Token，SESSION_TOKEN失效时自动OAuth登录        |
-| GH_TOKEN           | ❌ 可选  | GitHub(classic) token,用于自动更新session_token,以ghp_xxx开头|
-| NODE_LINK          | ❌ 可选  | 代理链接（如 vless:// vmess:// trojan:// hysteria2:// tuic:// anytls:// socks5:// )|
-| TG_BOT_TOKEN       | ❌ 可选  | Telegram Bot Token（用于发送通知）                      |
-| TG_CHAT_ID         | ❌ 可选  | Telegram Chat ID（接收通知的用户或群组 ID）               |
+> ⚠️ 站点有 CF 盾，太脏的机房节点过不去，建议用干净一点的出口；脚本内置 Turnstile 点击兜底，但不是每次都能过。
 
 ━━━━━━━━━━━━━━━━━━━━━━
 
-## 部署步骤
-1：fork 本项目，在actions菜单允许工作流
+## 实际逻辑（和旧版说明不一样的地方）
 
-2：在`setting`➡`secrets and variables`➡`Actions` 里添加上方必填的secrets
+1. **登录**：默认走「邮箱 + 密码」表单登录（`FORCE_PASSWORD_LOGIN` 默认 true）。登录成功后脚本会顺手把新的 `SESSION_TOKEN` 写回 Secret。
+2. **打开账单页 `/dash/billings`**：页面是前端渲染的，脚本会等到「到期日 / 续期按钮」真的出现在 DOM 里再读（固定 sleep 会读到空壳）。
+3. **判断状态**：
+   - 读到 `Expires 14 Dec 2026` 这类文字 → 记下到期日；
+   - 按钮显示 `Renewal cooldown HH:MM:SS` → 还在冷却，发「未到续期时间」收工；
+   - 按钮可点 → 点续期，过 Turnstile，刷新账单页比对到期日是否变化。
+4. **通知**：不管成败都发 Telegram，带截图。
+5. **清理**：跑完删掉旧的运行记录，所以历史只剩最近一条——想留证据请自己截图。
 
-3：去actions菜单手动试运行工作流,根据自己的服务到期日期自行在[renew.yml](.github/workflows/renew.yml)里调整cron运行时间
+## Free 计划的真相
 
-### SESSION_TOKEN 获取
-登录你的账号,按F12或页面空白处 右键➡检查➡选择应用程序或appcations 找到对应的字段点击获取对应的值，详情如图
-<img width="1200" height="600" alt="image" src="https://github.com/user-attachments/assets/e532b0d6-9f12-45fd-8af9-69e1029a1a92" />
+- **手动续期，每 4 天一次，每次 +4 天**，不是自动扣费；不续就到期停机。
+- 冷却没结束时按钮是灰的，脚本报「未到续期时间」是**正常状态**，不是失败。
+- 所以真正要关心的是账单页那句 `Expires …` 有没有一直往后走。
 
-### DISCORD_TOKEN 获取（用于 SESSION_TOKEN 失效后备用登录
-1. 浏览器登录 Discord（网页版）
-2. 按 F12 打开开发者工具 ➡ 网络 ➡ 点击任意频道 ➡ 选择左侧的任意api 
-3. 找到名为 `authorization字段` 的 值，即为discord token,详情如图所示
-<img width="1200" height="600" alt="image" src="https://github.com/user-attachments/assets/7276d62d-31ff-452c-9e13-165af8323f53" />
+## Secrets 配置
 
+| Secret | 必填 | 说明 |
+| --- | --- | --- |
+| `EMAIL` | ✅ | Bot-hosting 的**登录邮箱**（不是通知邮箱） |
+| `PASSWORD` | ✅ | 该邮箱的密码 |
+| `FORCE_PASSWORD_LOGIN` | ❌ | 默认 `true`：每次都走邮箱+密码。想回到 Cookie/Discord 登录就设成 `false` |
+| `SESSION_TOKEN` | ❌ | cookie 里的 `session_token`；脚本每次跑完会自动更新 |
+| `DISCORD_TOKEN` | ❌ | 备用登录方式（SESSION_TOKEN 失效时走 OAuth） |
+| `GH_TOKEN` | ❌ | classic PAT，勾 `repo`，用于自动更新 `SESSION_TOKEN` |
+| `TG_BOT_TOKEN` | ❌ | Telegram Bot Token（发通知） |
+| `TG_CHAT_ID` | ❌ | 接收通知的 chat id |
+| `NODE_LINK` | ❌ | 代理链接（vless/vmess/trojan/hysteria2/tuic/anytls/socks5） |
 
-> **作用**：当 `SESSION_TOKEN` 过期导致登录失败时，脚本会自动使用 Discord Token 走 OAuth 流程重新登录，并自动更新 `SESSION_TOKEN` Secret，实现永久免维护。
+### ⚠️ 最容易踩的坑：SESSION_TOKEN 属于哪个账号
 
+脚本续的是**这条 token 对应的账号**。如果它指向另一个没有 bot 的账号，账单页会写：
 
-### 获取 `GH_TOKEN`(GitHub Personal Access Token)
-1：点击GitHub 账户右上角头像 → Settings（设置）。
+> No renewal needed while you have no bots. The 4-day cycle starts when you deploy.
 
-2：左侧菜单底部点击 Developer settings（开发者设置）。
+这时候脚本报「无需续期 / 状态未知」不是 bug，是那个账号确实没东西可续。用邮箱+密码登录可以确认自己登的是哪个账号（账单页左上角的 Workspace 名字）。
 
-3：点击 Personal access tokens → Tokens (classic)。
+## 运行时间
 
-4：点击 Generate new token → Generate new token (classic)。
+- `workflow_dispatch`：Actions 页面手动跑。
+- `schedule`：默认每 6 小时跑一次。冷却期内跑只会多发一条「未到续期时间」，不影响；想省额度可以改成一天一次。
+- 如果你用外部 Cloudflare cron 唤醒（`repository_dispatch: active_cron`），可以把 `schedule` 那两行删掉。
 
-填写信息：
-- Note：起一个描述性名称（如 my-token）。
-- Expiration：选择过期时间（建议选No expiration永不过期）。
-- Select scopes：勾选所需权限（不知道如何勾选就全部勾选）。
-- 点击 Generate token，立即复制并妥保存生成的 token（离开页面后不能再查看）。
+## 看日志
 
-## 注意事项
-* 必填变量必须要填写
-* NODE_LINK支持的代理协议有：vmess,vless,hysteria2,tuic,anytls,socks5等
-* 自动续期不代表可以无底线的薅羊毛,不建议多账号
-* cron运行时间不一定准确,得根据实际到期时间修改,可在设置里暂停actions功能再开启
+- **绿勾不等于续上了**：登录失败脚本也是 `exit 0`。要看的几行：
+  - `📅 当前到期日期: …`
+  - `⏳ 续期按钮处于冷却: …` / `✅ 续期成功`
+  - `📄 页面可见文字 …`（找不到按钮时会打出来，用来判断是不是登错账号/页面没渲染）
+
+━━━━━━━━━━━━━━━━━━━━━━
 
 ## ⚠️ 免责声明
-* 本程序仅供学习了解, 非盈利目的，如转载须注明来源。
-* 使用本程序必循遵守部署服务器所在地、所在国家和用户所在国家的法律法规, 程序作者不对使用者任何不当行为负责。
+
+本程序仅供学习了解，非盈利目的，如转载须注明来源。使用本程序须遵守所在地、所在国家和用户所在国家的法律法规，程序作者不对使用者的任何不当行为负责。自动续期不代表可以无底线薅羊毛，不建议多账号。
