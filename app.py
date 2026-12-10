@@ -1039,6 +1039,14 @@ def main():
                                       photo=skip_png)
             else:
                 print("ℹ️ 未找到续期按钮或倒计时，状态未知")
+                try:
+                    body_txt = sb.get_text("body") or ""
+                    print(f"📄 页面可见文字({len(body_txt)} 字): {body_txt[:800]!r}")
+                    btn_n = js_eval(sb, "(() => document.querySelectorAll('button').length)()")
+                    print(f"🔘 页面按钮数: {btn_n}")
+                    print(f"🍪 当前 cookie 名: {[c.get('name') for c in sb.get_cookies()]}")
+                except Exception as e:
+                    print(f"⚠️ 诊断信息读取失败: {type(e).__name__}: {e}")
                 send_telegram_message(format_notification("ℹ️ 无需续期",
                                                           extra="当前状态未知，请手动检查",
                                                           expiry_date=current_expiry or "（未获取到）"),
