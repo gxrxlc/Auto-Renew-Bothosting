@@ -37,6 +37,9 @@ jobs:
       - name: 🚀 运行续期脚本
         env:
           EMAIL: ${{ secrets.EMAIL }}
+          PASSWORD: ${{ secrets.PASSWORD }}
+          # true 时每次都用邮箱+密码登录（SESSION_TOKEN 指向别的账号时用它兜底）
+          FORCE_PASSWORD_LOGIN: ${{ secrets.FORCE_PASSWORD_LOGIN || 'true' }}
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           SESSION_TOKEN: ${{ secrets.SESSION_TOKEN }}
