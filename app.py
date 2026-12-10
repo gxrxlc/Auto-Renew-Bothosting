@@ -8,8 +8,6 @@ from seleniumbase import SB
 
 # 环境变量配置(可以直接私库在双引号里填写)
 EMAIL         = os.environ.get("EMAIL") or ""           # 邮箱,只用于通知使用，可随意填写
-PASSWORD      = os.environ.get("PASSWORD") or ""        # 邮箱密码登录方式（方式3）, SESSION_TOKEN 与 Discord 都失效时的兜底
-FORCE_PASSWORD_LOGIN = os.environ.get("FORCE_PASSWORD_LOGIN", "false").lower() == "true"  # 手动触发时强制只走密码登录，用于测试
 SESSION_TOKEN = os.environ.get("SESSION_TOKEN") or ""   # session token，默认登录方式,非必须
 DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN") or ""   # Discord Token 备用登录方式, 失败时才使用,必须填写
 GH_TOKEN      = os.environ.get("GH_TOKEN") or ""        # GitHub PAT token,用于自动更新session token,可选
@@ -30,8 +28,8 @@ if DISCORD_TOKEN:
     _parts = DISCORD_TOKEN.split(",", 1)
     DC_TOKEN = _parts[-1].strip()
 
-if not SESSION_TOKEN and not DC_TOKEN and not (EMAIL and PASSWORD):
-    print("ℹ️ 未配置 SESSION_TOKEN、DISCORD_TOKEN 与 EMAIL/PASSWORD，脚本终止。")
+if not SESSION_TOKEN and not DC_TOKEN:
+    print("ℹ️ 未配置 SESSION_TOKEN 和 DISCORD_TOKEN,脚本终止。")
     sys.exit(1)
 
 # 构造cookie
@@ -625,50 +623,6 @@ def do_discord_login(sb) -> bool:
     return False
 
 
-# 方式3: 邮箱+密码登录（eooce 版移植；SESSION_TOKEN 与 Discord 都失效时的兜底）
-def do_password_login(sb) -> bool:
-    """用 EMAIL + PASSWORD 走表单登录 bot-hosting.net"""
-    print("\n🔑 通过邮箱+密码登录...")
-    try:
-        print("🌐 访问 https://bot-hosting.net/login")
-        sb.open("https://bot-hosting.net/login")
-        sb.wait_for_ready_state_complete()
-        sb.sleep(3)
-        dismiss_consent(sb)
-        sb.click('button[type="submit"]')  # 点击 Continue with email 按钮
-        sb.sleep(12)  # 等待页面加载
-        print("📧 填写邮箱...")
-        sb.input('input[type="email"]', EMAIL)
-        sb.sleep(1)
-        print("🔑 填写密码...")
-        sb.input('input[type="password"]', PASSWORD)
-        sb.sleep(3)
-        if wait_turnstile_present(sb):
-            if not solve_turnstile(sb, timeout=90, tag="登录 Turnstile", first_wait=8):
-                print("❌ 登录界面的 Turnstile 验证失败，尝试兜底点击...")
-                try:
-                    sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
-                    sb.sleep(4)
-                except Exception as e:
-                    print(f"⚠️ 兜底点击失败: {e}")
-        else:
-            print("ℹ️ 未检测到 Turnstile")
-        sb.sleep(1)
-        sb.click('button[type="submit"]')  # 点击登录按钮
-        print("🖱️ 提交登录按钮")
-        sb.sleep(6)  # 等待页面加载
-        sb.wait_for_ready_state_complete()
-        current_url = open_billings(sb)
-        if is_billings_url(current_url):
-            print("✅ Password 登录成功, 当前已到达账单页")
-            return True
-        print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
-        return False
-    except Exception as e:
-        print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
-        return False
-
-
 def open_billings(sb):
     print(f"🌐 访问 {BILLINGS_URL} ...")
     sb.open(BILLINGS_URL)
@@ -866,8 +820,8 @@ def main():
 
         login_ok = False
 
-        # 方式1: SESSION_TOKEN Cookie 登录（默认；FORCE_PASSWORD_LOGIN 时跳过）
-        if SESSION_TOKEN and not FORCE_PASSWORD_LOGIN:
+        # 方式1: SESSION_TOKEN Cookie 登录（默认）
+        if SESSION_TOKEN:
             print("🚀 启动浏览器...")
             sb.open("https://bot-hosting.net/")
             sb.wait_for_ready_state_complete()
@@ -885,8 +839,8 @@ def main():
             else:
                 print(f"❌ SESSION_TOKEN 登录失败，当前URL: {current_url}")
 
-        # 方式2: Discord OAuth 登录（备用；FORCE_PASSWORD_LOGIN 时跳过）
-        if not login_ok and DC_TOKEN and not FORCE_PASSWORD_LOGIN:
+        # 方式2: Discord OAuth 登录（备用）
+        if not login_ok and DC_TOKEN:
             _LOGIN_METHOD = "Discord Token"
             print("\n🔄 SESSION_TOKEN 登录失败或未配置，尝试 Discord OAuth 登录...")
             if do_discord_login(sb):
@@ -899,28 +853,12 @@ def main():
             else:
                 print("❌ Discord OAuth 登录失败")
 
-        # 方式3: 邮箱+密码登录（兜底；FORCE_PASSWORD_LOGIN 时直接走这条）
-        if not login_ok and EMAIL and PASSWORD:
-            _LOGIN_METHOD = "Password"
-            if FORCE_PASSWORD_LOGIN:
-                print("\n🔑 强制密码登录模式，跳过 Cookie 与 Discord 登录...")
-            else:
-                print("\n🔄 前两种登录均未成功，尝试邮箱+密码登录...")
-            if do_password_login(sb):
-                login_ok = True
-            else:
-                print("❌ Password 登录失败")
-
         if not login_ok:
             error_msg = "Cookie 已失效或页面异常"
-            if FORCE_PASSWORD_LOGIN:
-                error_msg = "Password 登录失败（强制密码登录）"
-            elif not SESSION_TOKEN and DC_TOKEN:
+            if not SESSION_TOKEN and DC_TOKEN:
                 error_msg = "Discord OAuth 登录失败"
             elif SESSION_TOKEN and DC_TOKEN:
                 error_msg = "SESSION_TOKEN 和 Discord OAuth 均失败"
-            elif EMAIL and PASSWORD:
-                error_msg = "SESSION_TOKEN、Discord OAuth 与 Password 登录均失败"
             send_telegram_message(format_notification("❌ 登录失败", error=error_msg),
                                   photo=shot(sb, "login_failed.png"))
             return
