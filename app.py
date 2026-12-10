@@ -623,19 +623,24 @@ def do_discord_login(sb) -> bool:
     return False
 
 
-def wait_for_billings_ready(sb, timeout=30) -> bool:
-    """账单页是前端渲染的：等到出现到期日/续期按钮/冷却文案，再开始抓内容。"""
+def wait_for_billings_ready(sb, timeout=40) -> bool:
+    """账单页是前端渲染的：等到续期按钮/到期日真的出现在 DOM 里再抓，别被脚本里的字样骗了。"""
+    selectors = [
+        'xpath=//button[contains(translate(., "RENEW", "renew"), "renew")]',
+        'xpath=//*[contains(text(), "Expires")]',
+        'xpath=//*[contains(text(), "Renewal cooldown")]',
+    ]
     end = time.time() + timeout
     while time.time() < end:
-        try:
-            page = sb.get_page_source() or ""
-            if re.search(r"[Ee]xpir|Renewal cooldown|Renew in|>Renew", page):
-                sb.sleep(1)
-                return True
-        except Exception:
-            pass
+        for sel in selectors:
+            try:
+                if sb.is_element_present(sel):
+                    sb.sleep(1)
+                    return True
+            except Exception:
+                pass
         sb.sleep(1)
-    print(f"⚠️ 账单页 {timeout}s 内没等到到期日/续期按钮，按当前内容继续")
+    print(f"⚠️ 账单页 {timeout}s 内没等到续期按钮/到期日，按当前内容继续")
     return False
 
 
