@@ -4,6 +4,8 @@ on:
   repository_dispatch:
     types: [active_cron] # 支持被 Cloudflare 外部秒级唤醒，解决 GitHub 定时延迟慢的问题
   workflow_dispatch:     # 保留手动触发按钮
+  schedule:
+    - cron: '0 */6 * * *' # 每 6 小时一次；冷却期内只报「未到续期时间」
 
 jobs:
   Renew-bot:
