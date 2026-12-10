@@ -623,11 +623,28 @@ def do_discord_login(sb) -> bool:
     return False
 
 
+def wait_for_billings_ready(sb, timeout=30) -> bool:
+    """账单页是前端渲染的：等到出现到期日/续期按钮/冷却文案，再开始抓内容。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            page = sb.get_page_source() or ""
+            if re.search(r"[Ee]xpir|Renewal cooldown|Renew in|>Renew", page):
+                sb.sleep(1)
+                return True
+        except Exception:
+            pass
+        sb.sleep(1)
+    print(f"⚠️ 账单页 {timeout}s 内没等到到期日/续期按钮，按当前内容继续")
+    return False
+
+
 def open_billings(sb):
     print(f"🌐 访问 {BILLINGS_URL} ...")
     sb.open(BILLINGS_URL)
     sb.wait_for_ready_state_complete()
     sb.sleep(3)
+    wait_for_billings_ready(sb)
     current_url = sb.get_current_url()
     print(f"📝 当前URL: {current_url}, Title: {sb.get_title()}")
     return current_url
@@ -880,6 +897,7 @@ def main():
         countdown_text = None
         possible_selectors = [
             'button:contains("Renew")',
+            'xpath=//button[contains(translate(., "RENEW", "renew"), "renew")]',
             'button:contains("Renew free plan")',
             'a:contains("Renew")',
             '[class*="renew"]',
@@ -960,6 +978,7 @@ def main():
             shot(sb, "after_renew_click.png")
             open_billings(sb)
             sb.sleep(3)
+            wait_for_billings_ready(sb)
 
             new_page_text = sb.get_page_source()
             new_expiry = extract_expiry_date(new_page_text)
