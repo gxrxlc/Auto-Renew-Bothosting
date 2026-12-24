@@ -45,6 +45,8 @@ COOKIES = {
 _LOGIN_METHOD = "SESSION_TOKEN"
 # 记录本次登录失败的具体原因（用于通知，避免只显示一句笼统的“登录失败”）
 _LOGIN_FAIL_REASON = ""
+# Turnstile 点击统计 / 最后一次控件截图（用于失败通知与排查）
+_TS_STATE = {"clicks": 0, "waited": 0, "last_shot": ""}
 
 # 获取cookie到期时间
 def get_cookie_info(sb, name):
@@ -540,15 +542,19 @@ def _os_click(sb, rect, x, y) -> bool:
     return _xdotool_click(ax, ay)
 
 
-def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=10) -> bool:
+def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=10, click_wait=25) -> bool:
     """等待 / 点击 Turnstile，直到拿到 token 或超时。
 
     与旧版的关键区别：
     - 先等 first_wait 秒（托管模式会自己通过，不需要点）；
     - 每次点击前先把控件滚进视口，点击用视口坐标（CDP），不再手算屏幕坐标；
-    - 每次点击后给足 12 秒让 Turnstile 出 token，不再每 10 秒重复点同一个框把验证打断；
+    - 每次点击后给足 click_wait 秒（默认 25s，旧版 12s 太短）让 Turnstile 出 token：
+      点击后控件会显示“正在验证…”，验证期间再点会打断它，2026-12-24 日志里 90s 点了 6 次一直没过；
     - 点击方式按 CDP → 内置 UC GUI → 系统级鼠标 依次降级，每次只点一下。
     """
+    _TS_STATE["clicks"] = 0
+    _TS_STATE["waited"] = 0
+    _TS_STATE["last_shot"] = ""
     if turnstile_token(sb):
         print(f"✅ {tag}已有 token")
         return True
@@ -577,6 +583,7 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=10) -> bool:
 
         x, y = _click_point(rect)
         clicks += 1
+        _TS_STATE["clicks"] = clicks
         print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框 @ 视口({x:.0f},{y:.0f}) 控件={rect['w']:.0f}x{rect['h']:.0f} 视口={rect['vw']:.0f}x{rect['vh']:.0f}")
 
         method = None
@@ -602,17 +609,33 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=10) -> bool:
                 break
         print(f"   ↳ 点击方式: {method}")
 
-        n = _wait_token(sb, 12)
+        # 点击后耐心等 click_wait 秒：轮询期间一旦拿到 token 会立刻返回，不会真的白等满
+        remain = max(0.0, deadline - time.time())
+        wait_s = min(click_wait, remain) if remain > 0 else click_wait
+        n = _wait_token(sb, wait_s)
+        _TS_STATE["waited"] = round(_TS_STATE["waited"] + wait_s, 1)
         if n:
             print(f"✅ {tag}已通过 (token_len={n})")
             return True
-        print("⚠️ 点击后 12s 内未拿到 token，保存控件截图供排查...")
-        shot_region(sb, rect, f"turnstile_state_{clicks}.png")
+        print(f"⚠️ 点击后 {wait_s:.0f}s 内未拿到 token（Turnstile 可能还在验证），保存控件截图供排查...")
+        p = shot_region(sb, rect, f"turnstile_state_{clicks}.png")
+        if p:
+            _TS_STATE["last_shot"] = p
+        if time.time() >= deadline:
+            break
         time.sleep(random.uniform(1.0, 2.0))
 
     ok = bool(turnstile_token(sb))
-    print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}")
+    print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}"
+          f"（点击 {_TS_STATE['clicks']} 次 / 等待 {_TS_STATE['waited']:.0f}s）")
     return ok
+
+
+def send_last_turnstile_shot():
+    """把最后一次 Turnstile 控件截图单独发到 Telegram，方便判断是没点上、转圈还是报错。"""
+    p = _TS_STATE.get("last_shot") or ""
+    if p and os.path.exists(p):
+        send_telegram_message("🔍 Turnstile 控件最后状态（失败时截图）", photo=p)
 
 
 # 关闭 Cookie 同意弹窗（走欧洲代理 IP 时会出现 Consent / Do not consent，会挡住 Turnstile）
@@ -973,7 +996,7 @@ def do_password_login(sb) -> bool:
                     ts_found = wait_turnstile_present(sb, timeout=45)
 
             if ts_found:
-                if not solve_turnstile(sb, timeout=90, tag="登录 Turnstile", first_wait=10):
+                if not solve_turnstile(sb, timeout=120, tag="登录 Turnstile", first_wait=10):
                     # 没有 token 时绝不能提交表单：网站会跳回 /login?error=disconnect（2026-12-19 日志）
                     last_reason = "登录页 Turnstile 验证未通过（点击后拿不到 token）"
                     print("⚠️ 本轮登录页 Turnstile 未通过，准备重载登录页获取新的验证...")
@@ -1367,32 +1390,46 @@ def main():
             countdown_text = extract_cooldown(page_source)
 
         if outer_renew_selector:
-            # 点击外部续期按钮等待弹窗
-            print("🔄 点击外部续期按钮，等待验证窗口...")
-            try:
-                dismiss_consent(sb)
-                sb.sleep(2)
-                sb.click(outer_renew_selector)
-                sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
-            except Exception as e:
-                print(f"❌ 点击外部按钮失败: {e}")
-                send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错",
-                                                          expiry_date=current_expiry or "（未获取到）"),
-                                      photo=shot(sb, "outer_click_failed.png"))
-                return
-
-            # 处理弹窗中的 Turnstile
-            print("🔒 检测弹窗中的 Turnstile 验证...")
             turnstile_passed = False
-            dismiss_consent(sb)
-            wait_turnstile_present(sb, timeout=15)
-            turnstile_passed = solve_turnstile(sb, timeout=90, tag="弹窗 Turnstile", first_wait=6)
+            for modal_try in range(1, 3):
+                if modal_try > 1:
+                    print(f"\n🔁 第 {modal_try} 轮：刷新账单页、重新打开续期弹窗再试 Turnstile...")
+                    open_billings(sb)
+                    sb.sleep(3)
+                # 点击外部续期按钮等待弹窗
+                print("🔄 点击外部续期按钮，等待验证窗口...")
+                try:
+                    dismiss_consent(sb)
+                    sb.sleep(2)
+                    sb.click(outer_renew_selector)
+                    sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
+                except Exception as e:
+                    print(f"❌ 点击外部按钮失败: {e}")
+                    if modal_try < 2:
+                        continue
+                    send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错",
+                                                              expiry_date=current_expiry or "（未获取到）"),
+                                          photo=shot(sb, "outer_click_failed.png"))
+                    return
+
+                # 处理弹窗中的 Turnstile
+                print("🔒 检测弹窗中的 Turnstile 验证...")
+                dismiss_consent(sb)
+                wait_turnstile_present(sb, timeout=15)
+                # 2026-12-24：每轮给 150s，点击后等 25s 再点下一次，避免打断“正在验证…”
+                turnstile_passed = solve_turnstile(sb, timeout=150, tag="弹窗 Turnstile", first_wait=6, click_wait=25)
+                if turnstile_passed:
+                    break
+                print(f"⚠️ 第 {modal_try} 轮弹窗 Turnstile 未通过（点击 {_TS_STATE['clicks']} 次 / 等待 {_TS_STATE['waited']:.0f}s）")
 
             if not turnstile_passed:
                 print("❌ Turnstile 验证最终未通过，脚本退出")
-                send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过",
+                err = (f"Turnstile 验证未通过（共点击 {_TS_STATE['clicks']} 次、等待 {_TS_STATE['waited']:.0f}s 仍无 token，"
+                       f"多为出口 IP 被 Cloudflare 拦截或代理太慢）")
+                send_telegram_message(format_notification("❌ 续期失败", error=err,
                                                           expiry_date=current_expiry or "（未获取到）"),
                                       photo=shot(sb, "turnstile_failed.png"))
+                send_last_turnstile_shot()
                 return
 
             # 点击弹窗里的续期按钮
@@ -1431,7 +1468,7 @@ def main():
                 sb.sleep(3)
                 dismiss_consent(sb)
                 wait_turnstile_present(sb, timeout=15)
-                if solve_turnstile(sb, timeout=90, tag="重试 Turnstile", first_wait=6) and click_modal_renew(sb, use_gui=False):
+                if solve_turnstile(sb, timeout=150, tag="重试 Turnstile", first_wait=6, click_wait=25) and click_modal_renew(sb, use_gui=False):
                     toast = read_toast(sb, 8) or toast
                     open_billings(sb)
                     sb.sleep(3)
