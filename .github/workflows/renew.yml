@@ -34,6 +34,27 @@ jobs:
         run: |
           bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
 
+      - name: 🔎 预检代理连通性（失败不影响后续步骤）
+        continue-on-error: true
+        run: |
+          if [ "$IS_PROXY" = "true" ]; then
+            for url in "https://bot-hosting.net/login" "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"; do
+              echo "== $url"
+              curl -x "$PROXY_SERVER" -sS -o /dev/null --max-time 20 \
+                -w "   HTTP %{http_code}  time=%{time_total}s\n" "$url" || echo "   请求失败（代理节点访问不了这个地址）"
+            done
+          else
+            echo "未使用代理，跳过"
+          fi
+
+      - name: 💾 恢复浏览器配置缓存（保留 Cloudflare 信任状态 / Cookie）
+        uses: actions/cache@v4
+        with:
+          path: chrome-profile
+          key: chrome-profile-${{ github.run_id }}
+          restore-keys: |
+            chrome-profile-
+
       - name: 🚀 运行续期脚本
         env:
           EMAIL: ${{ secrets.EMAIL }}
@@ -45,8 +66,21 @@ jobs:
           SESSION_TOKEN: ${{ secrets.SESSION_TOKEN }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          # 浏览器环境伪装：时区留空=按出口 IP 自动识别；语言默认 zh-CN；持久化配置目录跨运行保留 Cookie
+          BROWSER_TZ: ${{ secrets.BROWSER_TZ }}
+          BROWSER_LANG: zh-CN
+          PROFILE_DIR: ${{ github.workspace }}/chrome-profile
         run: |
           xvfb-run --auto-servernum python3 app.py
+
+      - name: 📤 上传截图（排查用）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-${{ github.run_id }}
+          path: "*.png"
+          if-no-files-found: ignore
+          retention-days: 3
 
       - name: 🧽 清理进程和临时文件
         if: always()
