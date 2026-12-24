@@ -1,13 +1,13 @@
 name: Auto Renew Bot-hosting
 
 on:
-  schedule:
-    - cron: '00 22 */2 * *' # 每天UTC 1点 (北京时间9点, 一般都会推迟),自行根据服务到期时间调整
-  workflow_dispatch:
+  repository_dispatch:
+    types: [active_cron] # 支持被 Cloudflare 外部秒级唤醒，解决 GitHub 定时延迟慢的问题
+  workflow_dispatch: # 保留手动触发按钮
 
 jobs:
   Renew-bot:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     permissions:
       actions: write
       contents: read
@@ -20,53 +20,45 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 🛠️ 安装 Python 依赖
-        shell: pwsh
+      - name: 🛠️ 安装系统依赖和 Python 依赖
         run: |
-          pip install seleniumbase requests pyautogui
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
+          pip install seleniumbase requests
           seleniumbase install chromedriver
 
       - name: ⚙ 设置代理 (sing-box)
         continue-on-error: true
-        shell: pwsh
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
         run: |
-          pwsh -NoProfile -ExecutionPolicy Bypass -File ./setup_proxy.ps1
+          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
 
       - name: 🚀 运行续期脚本
         env:
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
+          # true 时每次都用邮箱+密码登录（SESSION_TOKEN 指向别的账号时用它兜底）
+          FORCE_PASSWORD_LOGIN: ${{ secrets.FORCE_PASSWORD_LOGIN || 'true' }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          SESSION_TOKEN: ${{ secrets.SESSION_TOKEN }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          PYTHONUTF8: "1"
-          PYTHONIOENCODING: "utf-8"
         run: |
-          python app.py
-
-      - name: 📤 上传 Turnstile 调试截图
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: turnstile-debug
-          path: |
-            turnstile_debug.png
-            turnstile_after.png
-            turnstile_failed.png
-          if-no-files-found: ignore
+          xvfb-run --auto-servernum python3 app.py
 
       - name: 🧽 清理进程和临时文件
         if: always()
-        shell: pwsh
         run: |
-          Get-Process sing-box,chromedriver,chrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          Remove-Item -Force -ErrorAction SilentlyContinue sing-box.exe, sing-box-config.json, sing-box.log, sing-box.err, *.zip
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue sing-box-*-windows-amd64
+          pkill -f sing-box || true
+          pkill -f chromedriver || true
+          pkill -f chrome || true
+          pkill -f Xvfb || true
+          rm -f sing-box sing-box-config.json sing-box.log
 
       - name: 🧹 清理旧的工作流运行记录
         if: always()
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
