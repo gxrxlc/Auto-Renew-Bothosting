@@ -43,6 +43,8 @@ COOKIES = {
 
 # 记录本次登录方式（用于通知）
 _LOGIN_METHOD = "SESSION_TOKEN"
+# 记录本次登录失败的具体原因（用于通知，避免只显示一句笼统的“登录失败”）
+_LOGIN_FAIL_REASON = ""
 
 # 获取cookie到期时间
 def get_cookie_info(sb, name):
@@ -867,19 +869,87 @@ def _open_and_fill_password_form(sb):
     return True, ts_found
 
 
-def wait_turnstile_present(sb, timeout=12):
-    """Turnstile 脚本异步渲染，轮询等待组件出现。"""
-    deadline = time.time() + timeout
+# 2026-12-24 新增：Turnstile 加载诊断。登录页的 Turnstile 是前端动态插入
+# https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit 后渲染的，
+# 代理出口访问不到该脚本时，控件区域会一直空白，需要能区分“脚本没下载”和“控件没渲染”。
+TURNSTILE_DIAG_JS = r"""
+(() => {
+  const scripts = Array.from(document.querySelectorAll('script[src*="challenges.cloudflare.com"]'))
+    .map(s => s.src);
+  const res = performance.getEntriesByType('resource')
+    .filter(e => /challenges\.cloudflare\.com/.test(e.name))
+    .map(e => ({name: e.name, duration: Math.round(e.duration), size: e.transferSize || 0}));
+  return JSON.stringify({
+    turnstile: typeof window.turnstile,
+    scripts: scripts,
+    resources: res,
+    inputs: document.querySelectorAll('input[name="cf-turnstile-response"]').length,
+    iframes: document.querySelectorAll('iframe[src*="challenges.cloudflare.com"]').length,
+    online: navigator.onLine,
+    ready: document.readyState
+  });
+})()
+"""
+
+
+def turnstile_diag(sb) -> dict:
+    """采集 Turnstile 加载诊断信息：脚本是否插入/下载/执行，控件是否渲染。"""
+    try:
+        d = js_eval(sb, TURNSTILE_DIAG_JS)
+        return d if isinstance(d, dict) else {"raw": str(d)}
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {str(e)[:120]}"}
+
+
+def describe_turnstile_diag(d: dict) -> str:
+    """把诊断结果翻译成一句人话，方便直接看日志/通知。"""
+    if not d or d.get("error"):
+        return f"诊断失败({(d or {}).get('error', '无返回')})"
+    ts = d.get("turnstile", "undefined")
+    has_script = bool(d.get("scripts"))
+    has_res = bool(d.get("resources"))
+    if ts == "object" and (d.get("iframes") or d.get("inputs")):
+        return "Turnstile 脚本已加载，控件已渲染"
+    if ts == "object":
+        return "Turnstile 脚本已加载，但控件未渲染（render 未成功或被拦截）"
+    if has_script and not has_res:
+        return "已插入 Turnstile 脚本标签，但 api.js 未下载完成（被代理/网络阻断或超时）"
+    if has_script and has_res:
+        sizes = [r.get("size", 0) for r in d.get("resources") or []]
+        return f"Turnstile api.js 请求已发出但脚本未执行（size={sizes}，疑似被代理/Cloudflare 拦截或 TLS 失败）"
+    return "页面尚未插入 Turnstile 脚本（前端组件未运行或页面未加载完）"
+
+
+def wait_turnstile_present(sb, timeout=45, quiet=False):
+    """Turnstile 脚本异步渲染，轮询等待组件出现（默认 45s，慢代理也能等到）。
+    超时后打印诊断，帮助判断是脚本没下载还是控件没渲染。"""
+    start = time.time()
+    deadline = start + timeout
+    last_log = 0.0
     while time.time() < deadline:
         if jsr(sb, TURNSTILE_EXISTS_JS, False):
+            if not quiet:
+                print(f"✅ Turnstile 控件已出现（等待 {time.time() - start:.1f}s）")
             return True
+        elapsed = time.time() - start
+        if not quiet and elapsed - last_log >= 10:
+            last_log = elapsed
+            d = turnstile_diag(sb)
+            print(f"⏳ 等待 Turnstile 控件 {elapsed:.0f}s/{timeout}s：{describe_turnstile_diag(d)}")
         time.sleep(1)
+    d = turnstile_diag(sb)
+    if not quiet:
+        print(f"⚠️ 等待 {timeout}s 后 Turnstile 控件仍未出现：{describe_turnstile_diag(d)}")
+        print(f"   🩺 诊断详情: {json.dumps(d, ensure_ascii=False)}")
     return False
 
 
 def do_password_login(sb) -> bool:
-    """用 EMAIL + PASSWORD 走表单登录 bot-hosting.net"""
+    """用 EMAIL + PASSWORD 走表单登录 bot-hosting.net。
+    失败时把具体原因写入 _LOGIN_FAIL_REASON，Telegram 通知会带上，不用翻 Actions 日志。"""
+    global _LOGIN_FAIL_REASON
     print("\n🔑 通过邮箱+密码登录...")
+    last_reason = ""
     try:
         for page_try in range(1, 4):
             if page_try > 1:
@@ -888,29 +958,53 @@ def do_password_login(sb) -> bool:
 
             form_ok, ts_found = _open_and_fill_password_form(sb)
             if not form_ok:
+                last_reason = "登录页未加载出邮箱/密码表单"
+                shot(sb, f"login_form_missing_{page_try}.png")
                 continue
 
             src = (sb.get_page_source() or "").lower()
+            has_marker = ("cf-turnstile" in src or "challenges.cloudflare.com" in src)
+            if not ts_found and not has_marker:
+                # 前端组件可能还没来得及插入 Turnstile 脚本，再给 5 秒确认一次
+                sb.sleep(5)
+                src = (sb.get_page_source() or "").lower()
+                has_marker = ("cf-turnstile" in src or "challenges.cloudflare.com" in src)
+                if has_marker:
+                    ts_found = wait_turnstile_present(sb, timeout=45)
+
             if ts_found:
                 if not solve_turnstile(sb, timeout=90, tag="登录 Turnstile", first_wait=10):
                     # 没有 token 时绝不能提交表单：网站会跳回 /login?error=disconnect（2026-12-19 日志）
+                    last_reason = "登录页 Turnstile 验证未通过（点击后拿不到 token）"
                     print("⚠️ 本轮登录页 Turnstile 未通过，准备重载登录页获取新的验证...")
                     shot(sb, f"login_turnstile_fail_{page_try}.png")
                     continue
                 if not turnstile_token(sb):
+                    last_reason = "登录页 Turnstile token 为空，未提交表单"
                     print("❌ Turnstile 未拿到 token，不提交表单")
                     shot(sb, "login_no_token.png")
                     continue
+            elif has_marker:
+                # 2026-12-24 修复：源码里有 Turnstile 标记但控件没渲染出来。
+                # 旧版这里直接重载页面，结果重载又重新下载 api.js，3 次都卡死；
+                # 现在先打印诊断，脚本连续两次没加载成功就提前结束并给出明确原因。
+                d = turnstile_diag(sb)
+                last_reason = f"登录页 Turnstile 控件未出现（{describe_turnstile_diag(d)}）"
+                print(f"⚠️ 源码中存在 Turnstile 标记但控件未出现：{describe_turnstile_diag(d)}")
+                print(f"   🩺 诊断详情: {json.dumps(d, ensure_ascii=False)}")
+                shot(sb, f"login_turnstile_missing_{page_try}.png")
+                if d.get("turnstile") != "object" and page_try >= 2:
+                    print("⚠️ 连续两次 Turnstile 脚本未加载成功，提前结束重试（大概率是代理出口问题）")
+                    break
+                continue
             else:
-                if "cf-turnstile" in src or "challenges.cloudflare.com" in src:
-                    print("⚠️ 源码中存在 Turnstile 标记但控件未出现，按本轮失败重载")
-                    continue
                 print("ℹ️ 未检测到 Turnstile（页面无 Turnstile 标记）")
 
             print("🖱️ 提交登录按钮")
             sb.click('button[type="submit"]')  # 点击登录按钮
             sb.sleep(6)  # 等待页面加载
             sb.wait_for_ready_state_complete()
+            alert_text = ""
             try:
                 alert_text = jsr(sb, "var e=document.querySelector('p.alert[role=alert], [role=alert]');"
                                      " return e ? ((e.innerText || '').trim()) : '';", "")
@@ -918,21 +1012,37 @@ def do_password_login(sb) -> bool:
                     print(f"📩 页面提示: {alert_text}")
             except Exception:
                 pass
+            url_after_submit = ""
+            try:
+                url_after_submit = sb.get_current_url() or ""
+            except Exception:
+                pass
+            if "/2fa" in url_after_submit:
+                last_reason = "账号开启了两步验证(2FA)，密码登录后需要验证码，脚本无法自动完成"
+                print(f"⚠️ 登录后跳转到了两步验证页: {url_after_submit}")
+                shot(sb, f"login_2fa_{page_try}.png")
+                break
             current_url = open_billings(sb)
             if is_billings_url(current_url):
                 print("✅ Password 登录成功, 当前已到达账单页")
                 return True
             print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
+            if alert_text:
+                last_reason = f"提交后网站提示：{alert_text}"
+            else:
+                last_reason = f"提交后未进入账单页（URL: {current_url}）"
             if "error=" in current_url or "/login" in current_url:
                 shot(sb, f"login_submit_fail_{page_try}.png")
                 print("⚠️ 提交后仍停留在登录页，重载页面再试一轮...")
                 continue
-            return False
+            break
 
-        print("❌ 登录界面的 Turnstile 验证失败（已重载 3 次页面）")
+        _LOGIN_FAIL_REASON = last_reason or "登录界面的 Turnstile 验证失败（已重载 3 次页面）"
+        print(f"❌ 登录失败原因: {_LOGIN_FAIL_REASON}")
         shot(sb, "login_turnstile_fail.png")
         return False
     except Exception as e:
+        _LOGIN_FAIL_REASON = f"登录过程异常：{type(e).__name__}: {str(e)[:120]}"
         print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
         return False
 
@@ -1195,6 +1305,11 @@ def main():
                 error_msg = "SESSION_TOKEN 和 Discord OAuth 均失败"
             elif EMAIL and PASSWORD:
                 error_msg = "SESSION_TOKEN、Discord OAuth 与 Password 登录均失败"
+            if _LOGIN_FAIL_REASON and _LOGIN_METHOD == "Password":
+                error_msg += f"：{_LOGIN_FAIL_REASON}"
+                if "Turnstile" in _LOGIN_FAIL_REASON:
+                    error_msg += ("\n💡 多为代理节点访问 challenges.cloudflare.com 失败，"
+                                  "请换 NODE_LINK 节点或临时直连（IS_PROXY=false）")
             send_telegram_message(format_notification("❌ 登录失败", error=error_msg),
                                   photo=shot(sb, "login_failed.png"))
             return
