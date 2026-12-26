@@ -51,9 +51,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: chrome-profile
-          key: chrome-profile-${{ github.run_id }}
+          # v2：旧缓存里带着 Chrome 被 pkill 后残留的 SingletonLock（主机名每次不同），
+          # 恢复后 Chrome 直接退出报 cannot connect to chrome at 127.0.0.1:9222，换命名空间弃用旧缓存
+          key: chrome-profile-v2-${{ github.run_id }}
           restore-keys: |
-            chrome-profile-
+            chrome-profile-v2-
+
+      - name: 🧽 清理配置目录里的 Chrome 残留锁文件
+        run: |
+          rm -f chrome-profile/Singleton* chrome-profile/DevToolsActivePort 2>/dev/null || true
+          ls -la chrome-profile 2>/dev/null | head -20 || true
 
       - name: 🚀 运行续期脚本
         env:
@@ -91,6 +98,8 @@ jobs:
           pkill -f chrome || true
           pkill -f Xvfb || true
           rm -f sing-box sing-box-config.json sing-box.log
+          # 防止把 Chrome 残留锁文件写进缓存，导致下次启动报 cannot connect to chrome at 127.0.0.1:9222
+          rm -f chrome-profile/Singleton* chrome-profile/DevToolsActivePort 2>/dev/null || true
 
       - name: 🧹 清理旧的工作流运行记录
         if: always()
