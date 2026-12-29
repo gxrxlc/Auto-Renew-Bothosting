@@ -5,9 +5,16 @@ on:
     types: [active_cron] # 支持被 Cloudflare 外部秒级唤醒，解决 GitHub 定时延迟慢的问题
   workflow_dispatch: # 保留手动触发按钮
 
+# 同一时间只跑一个续期任务，避免重复触发导致并发登录
+concurrency:
+  group: renew-bot
+  cancel-in-progress: false
+
 jobs:
   Renew-bot:
-    runs-on: ubuntu-latest
+    # Windows runner 有真实桌面会话，uc_gui_click_captcha（PyAutoGUI 真实鼠标）才能点 Turnstile
+    runs-on: windows-latest
+    timeout-minutes: 30
     permissions:
       actions: write
       contents: read
@@ -20,66 +27,52 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 🛠️ 安装系统依赖和 Python 依赖
+      - name: 🛠️ 安装 Python 依赖
+        shell: pwsh
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
+          python -m pip install --upgrade pip
           pip install seleniumbase requests
           seleniumbase install chromedriver
 
-      - name: ⚙ 设置代理 (sing-box)
+      - name: ⚙ 设置代理 (sing-box, Windows)
+        id: proxy
         continue-on-error: true
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
+        shell: pwsh
         run: |
-          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
-
-      - name: 🔎 预检代理连通性（失败不影响后续步骤）
-        continue-on-error: true
-        run: |
-          if [ "$IS_PROXY" = "true" ]; then
-            for url in "https://bot-hosting.net/login" "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"; do
-              echo "== $url"
-              curl -x "$PROXY_SERVER" -sS -o /dev/null --max-time 20 \
-                -w "   HTTP %{http_code}  time=%{time_total}s\n" "$url" || echo "   请求失败（代理节点访问不了这个地址）"
-            done
-          else
-            echo "未使用代理，跳过"
-          fi
+          ./setup_proxy.ps1
 
       - name: 💾 恢复浏览器配置缓存（保留 Cloudflare 信任状态 / Cookie）
         uses: actions/cache@v4
         with:
           path: chrome-profile
-          # v2：旧缓存里带着 Chrome 被 pkill 后残留的 SingletonLock（主机名每次不同），
-          # 恢复后 Chrome 直接退出报 cannot connect to chrome at 127.0.0.1:9222，换命名空间弃用旧缓存
-          key: chrome-profile-v2-${{ github.run_id }}
+          key: chrome-profile-win-${{ github.run_id }}
           restore-keys: |
-            chrome-profile-v2-
+            chrome-profile-win-
 
       - name: 🧽 清理配置目录里的 Chrome 残留锁文件
+        shell: pwsh
         run: |
-          rm -f chrome-profile/Singleton* chrome-profile/DevToolsActivePort 2>/dev/null || true
-          ls -la chrome-profile 2>/dev/null | head -20 || true
+          Remove-Item -Force -ErrorAction SilentlyContinue chrome-profile\Singleton*, chrome-profile\DevToolsActivePort
+          if (Test-Path chrome-profile) { Get-ChildItem chrome-profile | Select-Object -First 15 | ForEach-Object { Write-Host $_.Name } }
 
-      - name: 🚀 运行续期脚本
+      - name: 🚀 运行续期脚本（仅邮箱+密码登录）
         env:
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
-          # true 时每次都用邮箱+密码登录（SESSION_TOKEN 指向别的账号时用它兜底）
-          FORCE_PASSWORD_LOGIN: ${{ secrets.FORCE_PASSWORD_LOGIN || 'true' }}
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
-          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
-          SESSION_TOKEN: ${{ secrets.SESSION_TOKEN }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           # 浏览器环境伪装：时区留空=按出口 IP 自动识别；语言默认 zh-CN；持久化配置目录跨运行保留 Cookie
           BROWSER_TZ: ${{ secrets.BROWSER_TZ }}
           BROWSER_LANG: zh-CN
-          PROFILE_DIR: ${{ github.workspace }}/chrome-profile
+          PROFILE_DIR: ${{ github.workspace }}\chrome-profile
+          HEADLESS: "false"
+          PYTHONUNBUFFERED: "1"
+          PYTHONIOENCODING: "utf-8"
+        shell: pwsh
         run: |
-          # 虚拟屏用 1920x1080，和浏览器 --window-size=1920,1080 对齐，避免控件被挤出视口
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 app.py
+          python app.py
 
       - name: 📤 上传截图（排查用）
         if: always()
@@ -92,26 +85,24 @@ jobs:
 
       - name: 🧽 清理进程和临时文件
         if: always()
+        shell: pwsh
         run: |
-          pkill -f sing-box || true
-          pkill -f chromedriver || true
-          pkill -f chrome || true
-          pkill -f Xvfb || true
-          rm -f sing-box sing-box-config.json sing-box.log
-          # 防止把 Chrome 残留锁文件写进缓存，导致下次启动报 cannot connect to chrome at 127.0.0.1:9222
-          rm -f chrome-profile/Singleton* chrome-profile/DevToolsActivePort 2>/dev/null || true
+          Get-Process sing-box, chromedriver, chrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Remove-Item -Force -ErrorAction SilentlyContinue chrome-profile\Singleton*, chrome-profile\DevToolsActivePort
 
       - name: 🧹 清理旧的工作流运行记录
         if: always()
+        continue-on-error: true
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          runs=$(gh run list --workflow="${{ github.workflow }}" --limit=100 --json databaseId --jq '.[].databaseId')
-          count=0
-          for run_id in $runs; do
-            count=$((count + 1))
-            if [ $count -gt 1 ]; then
-              echo "删除运行记录: $run_id"
-              gh run delete $run_id || true
-            fi
-          done
+          $runs = gh run list --workflow="${{ github.workflow }}" --limit=100 --json databaseId --jq '.[].databaseId'
+          $count = 0
+          foreach ($runId in $runs) {
+            $count++
+            if ($count -gt 1) {
+              Write-Host "删除运行记录: $runId"
+              gh run delete $runId 2>$null
+            }
+          }
